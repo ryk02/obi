@@ -38,10 +38,7 @@ module obi_atop_resolver
     /// Number of outstanding transactions. Only relevant if downstream interface is cut
     parameter int unsigned       NumTxns                   = 1,
     /// Enables LR and SC only, AMOs will be handled by core CV32E40PX
-    parameter bit                LRSC_ONLY                 = 1'b1,
-    /// OBI aid assigned to core CV32E40PX, necessary for Zawrs
-    // parameter int unsigned       NumCores = 1,
-    parameter logic [SbrPortObiCfg.IdWidth-1:0] CoreAid    = '0
+    parameter bit                LRSC_ONLY                 = 1'b1
 ) (
     input logic clk_i,
     input logic rst_ni,
@@ -53,22 +50,9 @@ module obi_atop_resolver
     output mgr_port_obi_req_t mgr_port_req_o,
     input  mgr_port_obi_rsp_t mgr_port_rsp_i,
 
-    // TODO: this signal cannot be incorporated in the OBI bus, check its routing upon system integration
-    output logic rsv_valid_o  // Zawrs: must flag to core the reservation status
-
-    /*
-    ----- DESIGN NOTE -----
-    The following flag is 1'b1 for 1 clock cycle when a sc.w instruction has a successful outcome
-    (i.e. meets its reservation correctly). This flag might be useful to implement a retry-mechanism in case
-    an AMO/LR/SC instruction fails for some reason. The eventual implementation of said retry-mechanism
-    should be done in software: the hardware implementation of AMO/LR/SC instructions in the core
-    CV32E40PX is considered completed as it is now (30/11/2026).
-    Refer to the official RISC-V standard for the A extension for more info and details:
-    https://docs.riscv.org/reference/isa/v20260120/unpriv/a-st-ext.html
-    -----------------------
-    */
-
-    // output logic              sc_success_o
+    // TODO: this signals cannot be incorporated in the OBI bus, check its routing upon system integration (i.e. MAGIA)
+    input logic [SbrPortObiCfg.IdWidth-1:0] core_aid_i,  // needed for Zawrs only, not Zaamo & Zalrsc
+    output logic rsv_valid_o                             // Zawrs: must flag to core the reservation status
 );
 
   if (!SbrPortObiCfg.OptionalCfg.UseAtop) $fatal(1, "Atomics require atop to be enabled");
@@ -76,7 +60,6 @@ module obi_atop_resolver
   if (SbrPortObiCfg.Integrity || MgrPortObiCfg.Integrity) $error("Integrity not supported");
   if (LRSC_ONLY && !LrScEnable) $fatal(1, "LRSC_ONLY requires LrScEnable to be enabled");
 
-  logic meta_valid, meta_ready;
   logic rdata_valid, rdata_ready;
 
   // read signal before register
@@ -141,17 +124,19 @@ module obi_atop_resolver
 
   // FIFO to allign SC outcome to memory response (every latency)
   typedef struct packed {
+    logic [SbrPortObiCfg.IdWidth-1:0] rid;
     logic is_sc;
     logic sc_ok;
   } sc_meta_t;
 
   sc_meta_t sc_meta_in, sc_meta_out;
-  logic     sc_meta_valid;
+  logic     sc_meta_valid, sc_meta_ready;
   logic     sc_successful_or_lr_d;
 
   assign sc_meta_in = '{
-      is_sc: LrScEnable && is_sc,
-      sc_ok: sc_successful_or_lr_d
+    rid:   sbr_port_req_i.a.aid,
+    is_sc: LrScEnable && is_sc,
+    sc_ok: sc_successful_or_lr_d
   };
 
   stream_fifo #(
@@ -165,7 +150,7 @@ module obi_atop_resolver
       .testmode_i('0),
       .usage_o   (),
       .valid_i   (sbr_port_req_i.req && sbr_port_rsp_o.gnt),
-      .ready_o   (),
+      .ready_o   (sc_meta_ready),
       .data_i    (sc_meta_in),
       .valid_o   (sc_meta_valid),
       .ready_i   (~last_amo_wb & rsp_happening),
@@ -181,6 +166,7 @@ module obi_atop_resolver
 
   typedef struct packed {
     logic [SbrPortObiCfg.DataWidth-1:0] data;
+    logic [SbrPortObiCfg.IdWidth-1:0]   rid;
     logic                               err;
     logic                               exokay;
     mgr_port_obi_r_optional_t           optional;
@@ -188,13 +174,15 @@ module obi_atop_resolver
   out_buffer_t out_buf_fifo_in, out_buf_fifo_out;
 
   assign out_buf_fifo_in = '{
-          data:     out_rdata,
-          err:      mgr_port_rsp_i.r.err,
-          exokay:   sc_meta_out.sc_ok,
-          optional: mgr_port_rsp_i.r.r_optional
-      };
+    data:     out_rdata,
+    rid:      sc_meta_out.rid,
+    err:      mgr_port_rsp_i.r.err,
+    exokay:   sc_meta_out.sc_ok,
+    optional: mgr_port_rsp_i.r.r_optional
+  };
 
   assign sbr_port_rsp_o.r.rdata = out_buf_fifo_out.data;
+  assign sbr_port_rsp_o.r.rid = out_buf_fifo_out.rid;
   assign sbr_port_rsp_o.r.err = out_buf_fifo_out.err;
   assign sbr_port_rsp_o.r.r_optional.exokay = out_buf_fifo_out.exokay;
   if (SbrPortObiCfg.OptionalCfg.RUserWidth) begin : gen_ruser
@@ -232,7 +220,7 @@ module obi_atop_resolver
 
   // Ready to output data if both meta and read data
   // are available (the read data will always be last)
-  assign sbr_port_rsp_o.rvalid = sc_meta_valid & rdata_valid & ~amo_wb;
+  assign sbr_port_rsp_o.rvalid = rdata_valid & ~amo_wb; // old: sc_meta_valid &
   // Only pop the data from the registers once both registers are ready
   if (SbrPortObiCfg.UseRReady) begin : gen_pop_rready
     assign pop_resp = sbr_port_rsp_o.rvalid & sbr_port_req_i.rready;
@@ -273,6 +261,15 @@ module obi_atop_resolver
 
       reservation_d = reservation_q;
       sc_successful_or_lr_d = 1'b0;
+
+      // combinational pre-computation of SC outcome (independent from gnt)
+      // keeps mgr_port_req_o.a.we (and so HCI wen) stable far all the stall's duration
+      if (sbr_port_req_i.req && reservation_q.valid && is_sc &&
+          (reservation_q.requester == unique_requester_id)) begin
+        sc_successful_or_lr_d = (reservation_q.addr[SbrPortObiCfg.AddrWidth-1:2] ==
+                                 sbr_port_req_i.a.addr[SbrPortObiCfg.AddrWidth-1:2]);
+      end
+
       // new valid transaction
       if (sbr_port_req_i.req && sbr_port_rsp_o.gnt) begin
         // acquisition of reservation (explicit LR or Zaamo load with LRSC_ONLY=1)
@@ -287,7 +284,7 @@ module obi_atop_resolver
         if ((unique_requester_id != reservation_q.requester) &&
             (sbr_port_req_i.a.addr[SbrPortObiCfg.AddrWidth-1:2] ==
              reservation_q.addr[SbrPortObiCfg.AddrWidth-1:2]) &&
-            (!((atop_op inside {ATOPLR, ATOPSC}) || !atop_op[5]) || sbr_port_req_i.a.we)) begin
+            (!((is_lr || is_sc) || !atop_op[5]) || sbr_port_req_i.a.we)) begin
           reservation_d.valid = 1'b0;
         end
 
@@ -301,18 +298,11 @@ module obi_atop_resolver
     end  // always_comb
 
     // rsv_valid_o = 1'b1 only if active and acquired by core (aid == CoreAid)
-    assign rsv_valid_o = reservation_q.valid && (reservation_q.requester == CoreAid);
+    assign rsv_valid_o = reservation_q.valid && (reservation_q.requester == core_aid_i);
   end else begin : gen_disable_lrcs
     assign sc_successful_or_lr_d = 1'b0;
     assign rsv_valid_o           = 1'b0;
   end
-
-  // logic sc_success_d, sc_success_q;
-
-  // assign sc_success_d = LrScEnable && is_sc && sc_successful_or_lr_d;
-  // `FF(sc_success_q, sc_success_d, 1'b0) // implicit: clk_i, rst_ni
-
-  // assign sc_success_o = sc_success_q;
 
   // ----------------
   // Atomics
